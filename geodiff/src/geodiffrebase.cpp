@@ -714,6 +714,8 @@ void _prepare_new_changeset( const Context *context,
     }
     else
     {
+      if ( context->isTableSkipped( entry.schemaChangeTableName() ) )
+        continue;
       simulateSchemaChange( currentSchema, entry );
       outChangesetTable = nullptr; // Invalidate cached schema, columns may change
 

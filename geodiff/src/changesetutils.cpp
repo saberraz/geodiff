@@ -77,6 +77,7 @@ std::vector<ChangesetEntry> invertChangesetReverse( ChangesetReader &reader )
       ChangesetDropTableEntry out;
       out.tableName = ctEntry->tableName;
       out.columns = ctEntry->columns;
+      out.metadata = ctEntry->metadata;
       invertedEntries.push_back( out );
     }
     else if ( const ChangesetAddColumnEntry *acEntry = std::get_if<ChangesetAddColumnEntry>( &entry ) )
@@ -94,6 +95,7 @@ std::vector<ChangesetEntry> invertChangesetReverse( ChangesetReader &reader )
       ChangesetCreateTableEntry out;
       out.tableName = dtEntry->tableName;
       out.columns = dtEntry->columns;
+      out.metadata = dtEntry->metadata;
       invertedEntries.push_back( out );
     }
     else if ( const ChangesetDropColumnEntry *dcEntry = std::get_if<ChangesetDropColumnEntry>( &entry ) )
@@ -246,6 +248,23 @@ static nlohmann::json columnInfoToJSON( const TableColumnInfo &column )
   return res;
 }
 
+static nlohmann::json tableDefinitionToJSON( const std::string &type, const std::string &name,
+                                             const std::vector<TableColumnInfo> &columns, const ChangesetTableMetadata &metadata )
+{
+  nlohmann::json res;
+  res["type"] = type;
+  res["tableName"] = name;
+  res["columns"] = nlohmann::json::array();
+  for ( const TableColumnInfo &column : columns )
+    res["columns"].push_back( columnInfoToJSON( column ) );
+  if ( metadata.attributes )
+    res["dataType"] = "attributes";
+  if ( !metadata.crs.wkt.empty() )
+    res["crs"] = { { "srsId", metadata.crs.srsId }, { "authName", metadata.crs.authName },
+                   { "authCode", metadata.crs.authCode }, { "wkt", metadata.crs.wkt } };
+  return res;
+}
+
 nlohmann::json changesetEntryToJSON( const ChangesetEntry &entry )
 {
   if ( const ChangesetDataEntry *dataEntry = std::get_if<ChangesetDataEntry>( &entry ) )
@@ -254,27 +273,11 @@ nlohmann::json changesetEntryToJSON( const ChangesetEntry &entry )
   }
   else if ( const ChangesetCreateTableEntry *ctEntry = std::get_if<ChangesetCreateTableEntry>( &entry ) )
   {
-    nlohmann::json res;
-    res["type"] = "create_table";
-    res["tableName"] = ctEntry->tableName;
-    res["columns"] = nlohmann::json::array();
-    for ( const TableColumnInfo &column : ctEntry->columns )
-    {
-      res["columns"].push_back( columnInfoToJSON( column ) );
-    }
-    return res;
+    return tableDefinitionToJSON( "create_table", ctEntry->tableName, ctEntry->columns, ctEntry->metadata );
   }
   else if ( const ChangesetDropTableEntry *dtEntry = std::get_if<ChangesetDropTableEntry>( &entry ) )
   {
-    nlohmann::json res;
-    res["type"] = "drop_table";
-    res["tableName"] = dtEntry->tableName;
-    res["columns"] = nlohmann::json::array();
-    for ( const TableColumnInfo &column : dtEntry->columns )
-    {
-      res["columns"].push_back( columnInfoToJSON( column ) );
-    }
-    return res;
+    return tableDefinitionToJSON( "drop_table", dtEntry->tableName, dtEntry->columns, dtEntry->metadata );
   }
   else if ( const ChangesetAddColumnEntry *acEntry = std::get_if<ChangesetAddColumnEntry>( &entry ) )
   {

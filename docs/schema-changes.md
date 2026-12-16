@@ -33,3 +33,27 @@ Adding a column somewhere else than at the end of the column list is not always
 possible without modifying the database around it (e.g. dropping constraints).
 We currently don't do that and just fail if a column addition is not easily
 possible.
+
+## SQLite and GeoPackage
+
+Use tables with primary keys and nullable, ordinary attribute columns for
+schema edits. GeoDiff rejects schema changes on tables without keys or with
+generated or hidden columns. Adding or removing a primary key or geometry
+column on an existing layer is unsupported. Removing a populated NOT NULL
+column cannot clear its contents, and adding NOT NULL columns is unsupported.
+
+A new feature layer gets entries in `gpkg_contents` and
+`gpkg_geometry_columns`. Bounds start as NULL so readers can compute them
+from the actual geometries. Registered attributes tables retain their
+registration. Ordinary auxiliary SQLite tables remain unregistered.
+New spatial references and attributes registrations use an
+[extension to the changeset format](changeset-format.md#optional-geopackage-registration).
+All clients and servers reading those changesets need support for it.
+
+Dropping a layer removes its GeoPackage registrations, GDAL count cache and
+standard RTree. Dropping a column removes its column metadata references.
+Inversion restores rows and core layer registrations. It does not reconstruct
+custom triggers, indexes (including optional RTrees), arbitrary constraints,
+descriptions or extension metadata. Spatial reference records can be shared
+and are retained when a layer is removed. Raster and tile schema changes are
+outside this workflow.

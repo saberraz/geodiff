@@ -267,20 +267,18 @@ bool isGeoPackage( const Context *context, std::shared_ptr<Sqlite3Db> db )
 }
 
 
-void sqliteTriggers( const Context *context, std::shared_ptr<Sqlite3Db> db, std::vector<std::string> &triggerNames, std::vector<std::string> &triggerCmds )
+std::vector<SqliteTrigger> sqliteTriggers( std::shared_ptr<Sqlite3Db> db )
 {
-  triggerNames.clear();
-  triggerCmds.clear();
-
-  Sqlite3Stmt statament;
-  statament.prepare( db, "%s", "select name, sql from sqlite_master where type = 'trigger'" );
+  std::vector<SqliteTrigger> triggers;
+  Sqlite3Stmt stmt;
+  stmt.prepare( db, "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'" );
   int rc;
-  while ( SQLITE_ROW == ( rc = sqlite3_step( statament.get() ) ) )
+  while ( SQLITE_ROW == ( rc = sqlite3_step( stmt.get() ) ) )
   {
-    const char *name = reinterpret_cast<const char *>( sqlite3_column_text( statament.get(), 0 ) );
-    const char *sql = reinterpret_cast<const char *>( sqlite3_column_text( statament.get(), 1 ) );
-
-    if ( !name || !sql )
+    const char *name = reinterpret_cast<const char *>( sqlite3_column_text( stmt.get(), 0 ) );
+    const char *table = reinterpret_cast<const char *>( sqlite3_column_text( stmt.get(), 1 ) );
+    const char *sql = reinterpret_cast<const char *>( sqlite3_column_text( stmt.get(), 2 ) );
+    if ( !name || !table || !sql )
       continue;
 
     /* typically geopackage from ogr would have these (table name is simple)
@@ -322,14 +320,11 @@ void sqliteTriggers( const Context *context, std::shared_ptr<Sqlite3Db> db, std:
       continue;
     if ( startsWith( triggerName, "trigger_delete_feature_count_" ) )
       continue;
-    triggerNames.push_back( name );
-    triggerCmds.push_back( sql );
+    triggers.push_back( {name, table, sql} );
   }
   if ( rc != SQLITE_DONE )
-  {
-    logSqliteError( context, db, "Failed to get list of triggers" );
-  }
-  statament.close();
+    throwSqliteError( db->get(), "Failed to get list of triggers" );
+  return triggers;
 }
 
 

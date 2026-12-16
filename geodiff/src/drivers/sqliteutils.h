@@ -93,10 +93,14 @@ void register_gpkg_extensions( std::shared_ptr<Sqlite3Db> db );
 
 bool isGeoPackage( const Context *context, std::shared_ptr<Sqlite3Db> db );
 
-void sqliteTriggers( const Context *context,
-                     std::shared_ptr<Sqlite3Db> db,
-                     std::vector<std::string> &triggerNames,
-                     std::vector<std::string> &triggerCmds );
+struct SqliteTrigger
+{
+  std::string name;
+  std::string table;
+  std::string sql;
+};
+
+std::vector<SqliteTrigger> sqliteTriggers( std::shared_ptr<Sqlite3Db> db );
 
 typedef std::pair<std::string, int> TableColumn; //table name, column ID tree, 4(specie)
 typedef std::map<TableColumn, TableColumn> ForeignKeys; // key is FK to value, e.g tree, 4(specie) -> species, 1(fid)

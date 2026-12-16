@@ -58,12 +58,16 @@ bool ChangesetReader::nextEntry( ChangesetEntry &entry )
     }
     else if ( type == ChangesetEntryType::OpCreateTable )
     {
-      entry = readCreateTableEntry();
+      ChangesetCreateTableEntry table;
+      readTableDefinition( table.tableName, table.columns, table.metadata );
+      entry = std::move( table );
       return true;
     }
     else if ( type == ChangesetEntryType::OpDropTable )
     {
-      entry = readDropTableEntry();
+      ChangesetDropTableEntry table;
+      readTableDefinition( table.tableName, table.columns, table.metadata );
+      entry = std::move( table );
       return true;
     }
     else if ( type == ChangesetEntryType::OpAddColumn )
@@ -106,6 +110,16 @@ char ChangesetReader::readByte()
 
 int ChangesetReader::readVarint()
 {
+  // SQLite's decoder assumes that up to nine bytes are readable.
+  const int remaining = mBuffer->size() - mOffset;
+  if ( remaining < 9 )
+  {
+    int i = 0;
+    while ( i < remaining && ( mBuffer->c_buf()[mOffset + i] & 0x80 ) )
+      ++i;
+    if ( i == remaining )
+      throwReaderError( "Incomplete varint" );
+  }
   u32 value;
   const unsigned char *ptr = reinterpret_cast<const unsigned char *>( mBuffer->c_buf() ) + mOffset;
   int nBytes = getVarint32( ptr, value );
@@ -145,6 +159,8 @@ void ChangesetReader::readRowValues( std::vector<Value> &values )
       // 64-bit int (big endian)
       int64_t v;
       uint64_t x;
+      if ( mBuffer->size() - mOffset < 8 )
+        throwReaderError( "Incomplete numeric value" );
       memcpy( &x, mBuffer->c_buf() + mOffset, 8 );
       mOffset += 8;
       x = be64toh( x ); // convert big endian to host
@@ -156,6 +172,8 @@ void ChangesetReader::readRowValues( std::vector<Value> &values )
       // 64-bit double (big endian)
       double v;
       uint64_t x;
+      if ( mBuffer->size() - mOffset < 8 )
+        throwReaderError( "Incomplete numeric value" );
       memcpy( &x, mBuffer->c_buf() + mOffset, 8 );
       mOffset += 8;
       x = be64toh( x ); // convert big endian to host
@@ -165,7 +183,7 @@ void ChangesetReader::readRowValues( std::vector<Value> &values )
     else if ( type == Value::TypeText || type == Value::TypeBlob ) // 0x03 or 0x04
     {
       int len = readVarint();
-      if ( mOffset + len > mBuffer->size() )
+      if ( len < 0 || len > mBuffer->size() - mOffset )
         throwReaderError( "readRowValues: text/blob: at the end of buffer" );
       values[i].setString( type == Value::TypeText ? Value::TypeText : Value::TypeBlob, mBuffer->c_buf() + mOffset, len );
       mOffset += len;
@@ -232,7 +250,10 @@ TableColumnInfo ChangesetReader::readColumnInfo()
 {
   TableColumnInfo column;
   column.name = readNullTerminatedString();
-  column.type.baseType = static_cast<TableColumnType::BaseType>( readByte() );
+  const unsigned char type = readByte();
+  if ( type > TableColumnType::DATETIME )
+    throwReaderError( "Unknown column type" );
+  column.type.baseType = static_cast<TableColumnType::BaseType>( type );
   column.type.dbType = column.type.baseTypeToString( column.type.baseType );
   char flags = readByte();
   column.isPrimaryKey = flags & 1;
@@ -246,34 +267,40 @@ TableColumnInfo ChangesetReader::readColumnInfo()
   return column;
 }
 
-ChangesetCreateTableEntry ChangesetReader::readCreateTableEntry()
+void ChangesetReader::readTableDefinition( std::string &name, std::vector<TableColumnInfo> &columns, ChangesetTableMetadata &metadata )
 {
-  ChangesetCreateTableEntry entry;
-  entry.tableName = readNullTerminatedString();
-  int columnCount = readVarint();
-  if ( columnCount < 0 || columnCount > 65536 )
-    throwReaderError( "readCreateTableEntry: unexpected number of columns" );
-  entry.columns.resize( columnCount );
-  for ( size_t i = 0; i < entry.columns.size(); i++ )
+  name = readNullTerminatedString();
+  int count = readVarint();
+  if ( count == ChangesetTableMetadata::Attributes )
   {
-    entry.columns[i] = readColumnInfo();
+    metadata.attributes = true;
+    count = readVarint();
   }
-  return entry;
-}
-
-ChangesetDropTableEntry ChangesetReader::readDropTableEntry()
-{
-  ChangesetDropTableEntry entry;
-  entry.tableName = readNullTerminatedString();
-  int columnCount = readVarint();
-  if ( columnCount < 0 || columnCount > 65536 )
-    throwReaderError( "readDropTableEntry: unexpected number of columns" );
-  entry.columns.resize( columnCount );
-  for ( size_t i = 0; i < entry.columns.size(); i++ )
+  else if ( count == ChangesetTableMetadata::SpatialReference )
   {
-    entry.columns[i] = readColumnInfo();
+    metadata.crs.authName = readNullTerminatedString();
+    metadata.crs.authCode = readVarint();
+    metadata.crs.wkt = readNullTerminatedString();
+    if ( metadata.crs.wkt.empty() )
+      throwReaderError( "Missing spatial reference definition" );
+    count = readVarint();
   }
-  return entry;
+  if ( count <= 0 || count > 65536 )
+    throwReaderError( "Unexpected number of columns in table definition" );
+  bool spatial = false;
+  for ( int i = 0; i < count; ++i )
+  {
+    columns.push_back( readColumnInfo() );
+    if ( columns.back().isGeometry )
+    {
+      if ( spatial || metadata.attributes )
+        throwReaderError( "Unexpected geometry column in table definition" );
+      spatial = true;
+      metadata.crs.srsId = columns.back().geomSrsId;
+    }
+  }
+  if ( !spatial && !metadata.crs.wkt.empty() )
+    throwReaderError( "Spatial reference without a geometry column" );
 }
 
 ChangesetAddColumnEntry ChangesetReader::readAddColumnEntry()

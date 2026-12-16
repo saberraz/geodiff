@@ -46,8 +46,8 @@ class ChangesetWriter
     void writeColumnInfo( const TableColumnInfo &column );
 
     void writeDataEntry( const ChangesetDataEntry &entry );
-    void writeCreateTableEntry( const ChangesetCreateTableEntry &entry );
-    void writeDropTableEntry( const ChangesetDropTableEntry &entry );
+    void writeTableDefinition( const std::string &name, const std::vector<TableColumnInfo> &columns,
+                               const ChangesetTableMetadata &metadata );
     void writeAddColumnEntry( const ChangesetAddColumnEntry &entry );
     void writeDropColumnEntry( const ChangesetDropColumnEntry &entry );
 

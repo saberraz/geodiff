@@ -67,6 +67,7 @@ This entry creates a new empty table:
 
 - 1 byte: Constant 0x61 (lowercase 'a')
 - Null-terminated string: Table name
+- Optional GeoPackage registration (see below).
 - Varint: Number of columns in the table.
 - nCol entries: Table column info.
 
@@ -77,8 +78,24 @@ information is kept for the purpose of rebasing and inverting the changeset.
 
 - 1 byte: Constant 0x41 (uppercase 'A')
 - Null-terminated string: Table name
+- Optional GeoPackage registration (see below).
 - Varint: Number of columns in the table.
 - nCol entries: Table column info.
+
+## Optional GeoPackage registration
+
+CREATE and DROP carry the same information so that an inverted DROP can
+restore a layer. Before the column count, the writer may include one marker:
+
+- Varint 65537 identifies a registered GeoPackage attributes table.
+- Varint 65538 introduces a spatial reference. It is followed by a
+  null-terminated authority name, a varint authority code and a null-terminated
+  WKT definition. The geometry column carries the local SRS ID.
+
+Without a marker the first varint is the column count (1–65536). Ordinary
+SQLite tables and feature layers using SRS IDs -1, 0 or 4326 need no marker.
+Readers from PR 252 without this extension reject both markers as invalid
+column counts. Coordinate upgrades before exchanging extended changesets.
 
 ## Add column entry
 
@@ -138,9 +155,11 @@ is followed by:
 # Table column info
 
 - Null-terminated string: column name
-- 1 byte: Column type (same as record)
+- 1 byte: Column type (0 text, 1 integer, 2 double, 3 boolean, 4 blob,
+  5 geometry, 6 date, 7 datetime)
 - 1 byte: Flags packed as bits. From LSb:
   - is primary key
+  - is not null
   - is autoincrement
   - is geometry column
   - geometry has Z coordinate

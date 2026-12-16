@@ -43,9 +43,15 @@ void ChangesetWriter::writeEntry( const ChangesetEntry &entry )
   if ( const ChangesetDataEntry *dataEntry = std::get_if<ChangesetDataEntry>( &entry ) )
     writeDataEntry( *dataEntry );
   else if ( const ChangesetCreateTableEntry *ctEntry = std::get_if<ChangesetCreateTableEntry>( &entry ) )
-    writeCreateTableEntry( *ctEntry );
+  {
+    writeByte( static_cast<char>( ChangesetEntryType::OpCreateTable ) );
+    writeTableDefinition( ctEntry->tableName, ctEntry->columns, ctEntry->metadata );
+  }
   else if ( const ChangesetDropTableEntry *dtEntry = std::get_if<ChangesetDropTableEntry>( &entry ) )
-    writeDropTableEntry( *dtEntry );
+  {
+    writeByte( static_cast<char>( ChangesetEntryType::OpDropTable ) );
+    writeTableDefinition( dtEntry->tableName, dtEntry->columns, dtEntry->metadata );
+  }
   else if ( const ChangesetAddColumnEntry *acEntry = std::get_if<ChangesetAddColumnEntry>( &entry ) )
     writeAddColumnEntry( *acEntry );
   else if ( const ChangesetDropColumnEntry *dcEntry = std::get_if<ChangesetDropColumnEntry>( &entry ) )
@@ -148,26 +154,22 @@ void ChangesetWriter::writeDataEntry( const ChangesetDataEntry &entry )
     writeRowValues( entry.newValues );
 }
 
-void ChangesetWriter::writeCreateTableEntry( const ChangesetCreateTableEntry &entry )
+void ChangesetWriter::writeTableDefinition( const std::string &name, const std::vector<TableColumnInfo> &columns,
+                                           const ChangesetTableMetadata &metadata )
 {
-  writeByte( static_cast<char>( ChangesetEntryType::OpCreateTable ) );
-  writeNullTerminatedString( entry.tableName );
-  writeVarint( static_cast<int>( entry.columns.size() ) );
-  for ( const TableColumnInfo &column : entry.columns )
+  writeNullTerminatedString( name );
+  if ( metadata.attributes )
+    writeVarint( ChangesetTableMetadata::Attributes );
+  else if ( !metadata.crs.wkt.empty() )
   {
-    writeColumnInfo( column );
+    writeVarint( ChangesetTableMetadata::SpatialReference );
+    writeNullTerminatedString( metadata.crs.authName );
+    writeVarint( metadata.crs.authCode );
+    writeNullTerminatedString( metadata.crs.wkt );
   }
-}
-
-void ChangesetWriter::writeDropTableEntry( const ChangesetDropTableEntry &entry )
-{
-  writeByte( static_cast<char>( ChangesetEntryType::OpDropTable ) );
-  writeNullTerminatedString( entry.tableName );
-  writeVarint( static_cast<int>( entry.columns.size() ) );
-  for ( const TableColumnInfo &column : entry.columns )
-  {
+  writeVarint( static_cast<int>( columns.size() ) );
+  for ( const TableColumnInfo &column : columns )
     writeColumnInfo( column );
-  }
 }
 
 void ChangesetWriter::writeAddColumnEntry( const ChangesetAddColumnEntry &entry )
