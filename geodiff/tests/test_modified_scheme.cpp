@@ -594,22 +594,24 @@ TEST( ModifiedSchemeTest, rebase_redundant_create_table )
   testSchemaDiffRebaseWith( driverName, "rebase_redundant_create_table", 0,
                             [ = ]( Driver & db )
   {
-    db.executeSql( "CREATE TABLE vehicles (fid INTEGER, name TEXT, type TEXT)" );
+    db.executeSql( "CREATE TABLE vehicles (fid INTEGER PRIMARY KEY, name TEXT, type TEXT)" );
     db.executeSql( "INSERT INTO vehicles VALUES (1, 'T3', 'tram')" );
     db.executeSql( "INSERT INTO vehicles VALUES (2, 'KT8D5', 'tram')" );
   },
   [ = ]( Driver & db )
   {
-    db.executeSql( "CREATE TABLE vehicles (fid INTEGER, name TEXT, type TEXT)" );
+    db.executeSql( "CREATE TABLE vehicles (fid INTEGER PRIMARY KEY, name TEXT, type TEXT)" );
     db.executeSql( "INSERT INTO vehicles VALUES (1, 'T3', 'tram')" );
     db.executeSql( "INSERT INTO vehicles VALUES (2, '14T', 'tram')" );
   },
   [ = ]( Driver & db )
   {
-    db.executeSql( "CREATE TABLE vehicles (fid INTEGER, name TEXT, type TEXT)" );
+    db.executeSql( "CREATE TABLE vehicles (fid INTEGER PRIMARY KEY, name TEXT, type TEXT)" );
     db.executeSql( "INSERT INTO vehicles VALUES (1, 'T3', 'tram')" );
     db.executeSql( "INSERT INTO vehicles VALUES (2, 'KT8D5', 'tram')" );
-    db.executeSql( "INSERT INTO vehicles VALUES (3, '14T', 'tram')" );
+    // Both clients inserted independent features with IDs 1 and 2.
+    db.executeSql( "INSERT INTO vehicles VALUES (3, 'T3', 'tram')" );
+    db.executeSql( "INSERT INTO vehicles VALUES (4, '14T', 'tram')" );
   } );
 }
 
@@ -621,11 +623,11 @@ TEST( ModifiedSchemeTest, rebase_conflict_create_table )
   testSchemaDiffRebaseWith( driverName, "rebase_conflict_create_table", 1,
                             [ = ]( Driver & db )
   {
-    db.executeSql( "CREATE TABLE vehicles (fid INTEGER, name TEXT, type TEXT)" );
+    db.executeSql( "CREATE TABLE vehicles (fid INTEGER PRIMARY KEY, name TEXT, type TEXT)" );
   },
   [ = ]( Driver & db )
   {
-    db.executeSql( "CREATE TABLE vehicles (fid INTEGER, name TEXT, manufacturer TEXT)" );
+    db.executeSql( "CREATE TABLE vehicles (fid INTEGER PRIMARY KEY, name TEXT, manufacturer TEXT)" );
   },
   [ = ]( Driver & db ) { } );
 }

@@ -48,8 +48,7 @@ class ChangesetReader
     void readTableRecord();
     ChangesetDataEntry readDataEntry( ChangesetEntryType type );
     TableColumnInfo readColumnInfo();
-    ChangesetCreateTableEntry readCreateTableEntry();
-    ChangesetDropTableEntry readDropTableEntry();
+    void readTableDefinition( std::string &name, std::vector<TableColumnInfo> &columns, ChangesetTableMetadata &metadata );
     ChangesetAddColumnEntry readAddColumnEntry();
     ChangesetDropColumnEntry readDropColumnEntry();
 

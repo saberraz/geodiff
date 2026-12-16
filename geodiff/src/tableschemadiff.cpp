@@ -69,6 +69,7 @@ void simulateSchemaChange( DatabaseSchema &schema, const ChangesetEntry &entry )
     TableSchema ts;
     ts.name = ctEntry->tableName;
     ts.columns = ctEntry->columns;
+    ts.crs = ctEntry->metadata.crs;
     schema.tables.push_back( ts );
   }
   else if ( const ChangesetDropTableEntry *dtEntry = std::get_if<ChangesetDropTableEntry>( &entry ) )

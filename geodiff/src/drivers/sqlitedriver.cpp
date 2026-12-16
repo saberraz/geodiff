@@ -570,7 +570,7 @@ static Value changesetValue( sqlite3_value *v )
   return x;
 }
 
-static void handleInserted( const Context *context, TableDiffContext &diffContext, bool reverse )
+static void handleInserted( TableDiffContext &diffContext, bool reverse )
 {
   std::string sqlInserted = sqlFindInserted( diffContext, reverse );
   Sqlite3Stmt statementI;
@@ -602,7 +602,7 @@ static void handleInserted( const Context *context, TableDiffContext &diffContex
   }
   if ( rc != SQLITE_DONE )
   {
-    logSqliteError( context, diffContext.db, "Failed to write information about inserted rows in table " + diffContext.schemaModified.name );
+    throwSqliteError( diffContext.db->get(), "Failed to read rows in " + diffContext.schemaModified.name );
   }
 }
 
@@ -683,7 +683,7 @@ static void handleUpdated( const Context *context, TableDiffContext &diffContext
   }
   if ( rc != SQLITE_DONE )
   {
-    logSqliteError( context, diffContext.db, "Failed to write information about inserted rows in table " + diffContext.schemaModified.name );
+    throwSqliteError( diffContext.db->get(), "Failed to read rows in " + diffContext.schemaModified.name );
   }
 }
 
@@ -702,22 +702,22 @@ static void writeDataChangesForSchemaChange( std::shared_ptr<Sqlite3Db> db, cons
     if ( droppedColIdx == SIZE_MAX )
       throw GeoDiffException( "Could not find column " + dcEntry->column.name + " to delete" );
 
-    std::string pkeyColStr;
+    // Read the key and dropped value in table order, even if a key column
+    // follows the dropped column or a composite key straddles it.
+    std::string projection;
     for ( const TableColumnInfo &c : table.columns )
     {
-      if ( c.isPrimaryKey )
+      if ( c.isPrimaryKey || c.name == dcEntry->column.name )
       {
-        if ( !pkeyColStr.empty() )
-          pkeyColStr += ", ";
-        pkeyColStr += sqlitePrintf( "\"%w\"", c.name.c_str() );
+        if ( !projection.empty() )
+          projection += ", ";
+        projection += sqlitePrintf( "\"%w\"", c.name.c_str() );
       }
     }
-    if ( pkeyColStr.empty() )
-      throw GeoDiffException( "Table " + table.name + " has no primary key" );
 
     Sqlite3Stmt stmt;
-    stmt.prepare( db, "SELECT %s, \"%w\" FROM \"main\".\"%w\" WHERE \"%w\" IS NOT NULL",
-                  pkeyColStr.c_str(), dcEntry->column.name.c_str(), dcEntry->tableName.c_str(), dcEntry->column.name.c_str() );
+    stmt.prepare( db, "SELECT %s FROM main.\"%w\" WHERE \"%w\" IS NOT NULL",
+                  projection.c_str(), table.name.c_str(), dcEntry->column.name.c_str() );
 
     writer.beginTable( schemaToChangesetTable( table.name, table ) );
     int rc;
@@ -753,6 +753,8 @@ static void writeDataChangesForSchemaChange( std::shared_ptr<Sqlite3Db> db, cons
 
       writer.writeEntry( e );
     }
+    if ( rc != SQLITE_DONE )
+      throwSqliteError( db->get(), "Failed to read dropped column in " + table.name );
   }
   else if ( const ChangesetDropTableEntry *dtEntry = std::get_if<ChangesetDropTableEntry>( &entry ) )
   {
@@ -780,6 +782,8 @@ static void writeDataChangesForSchemaChange( std::shared_ptr<Sqlite3Db> db, cons
 
       writer.writeEntry( e );
     }
+    if ( rc != SQLITE_DONE )
+      throwSqliteError( db->get(), "Failed to read dropped table " + table.name );
   }
 }
 
@@ -796,8 +800,50 @@ void SqliteDriver::createChangeset( ChangesetWriter &writer )
     currentSchemata[tbl.name] = tbl;
 
   auto schemaDiffEntries = diffDatabaseSchema( schemaBase, schemaModified );
-  for ( const ChangesetEntry &entry : schemaDiffEntries )
+  for ( ChangesetEntry &entry : schemaDiffEntries )
   {
+    // Never emit DDL for a table whose data we cannot transfer. In particular,
+    // dumpTableData() would silently skip all rows in a new keyless table.
+    const std::string name = entry.schemaChangeTableName();
+    auto *create = std::get_if<ChangesetCreateTableEntry>( &entry );
+    const TableSchema *table = create ? schemaModified.tableByName( name ) : schemaBase.tableByName( name );
+    if ( !table || !table->hasPrimaryKey() )
+      throw GeoDiffException( "Schema changes require a primary key in table " + name );
+
+    // Hidden columns are absent from TableSchema. A SELECT * dump of a
+    // generated column could shift values into unrelated fields.
+    for ( bool modified : { false, true } )
+    {
+      if ( !( modified ? schemaModified : schemaBase ).tableByName( name ) )
+        continue;
+      const auto [defs, crs] = sqliteColumns( databaseName( modified ), name );
+      for ( const auto &def : defs )
+        if ( def.hidden )
+          throw GeoDiffException( "Schema changes on generated or hidden columns are unsupported in " + name );
+    }
+
+    // Retain the source registration on both CREATE and DROP so that
+    // inversion can restore a layer even after its metadata has gone.
+    auto *drop = std::get_if<ChangesetDropTableEntry>( &entry );
+    if ( create || drop )
+    {
+      ChangesetTableMetadata &metadata = create ? create->metadata : drop->metadata;
+      const std::string source = databaseName( create != nullptr );
+      if ( table->geometryColumn() != SIZE_MAX )
+      {
+        // Every GeoPackage already contains the two undefined systems and WGS 84.
+        if ( table->crs.srsId != -1 && table->crs.srsId != 0 && table->crs.srsId != 4326 )
+          metadata.crs = table->crs;
+      }
+      else if ( tableExists( mDb, "gpkg_contents", source ) )
+      {
+        const auto rows = executeSql( sqlitePrintf( "SELECT data_type FROM %s.gpkg_contents WHERE table_name=%Q",
+                                                   source.c_str(), name.c_str() ) );
+        if ( !rows.empty() && rows[0][0] != "attributes" )
+          throw GeoDiffException( "Unsupported GeoPackage layer type for " + name );
+        metadata.attributes = !rows.empty();
+      }
+    }
     writeDataChangesForSchemaChange( mDb, currentSchemata, writer, entry );
     writer.writeEntry( entry );
 
@@ -859,8 +905,8 @@ void SqliteDriver::createChangeset( ChangesetWriter &writer )
         diffContext.newColumns.push_back( modifiedColumn );
     }
 
-    handleInserted( context(), diffContext, false );  // INSERT
-    handleInserted( context(), diffContext, true );   // DELETE
+    handleInserted( diffContext, false );  // INSERT
+    handleInserted( diffContext, true );   // DELETE
     handleUpdated( context(), diffContext );          // UPDATE
   }
 }
@@ -1112,21 +1158,23 @@ static void addGpkgCrsDefinition( std::shared_ptr<Sqlite3Db> db, const CrsDefini
   //   definition  TEXT NOT NULL, description TEXT
 
   Sqlite3Stmt stmtCheck;
-  stmtCheck.prepare( db, "select count(*) from gpkg_spatial_ref_sys where srs_id = %d;", crs.srsId );
+  stmtCheck.prepare( db, "SELECT organization, organization_coordsys_id FROM gpkg_spatial_ref_sys WHERE srs_id = %d", crs.srsId );
   int res = sqlite3_step( stmtCheck.get() );
-  if ( res != SQLITE_ROW )
+  if ( res == SQLITE_ROW )
   {
-    throwSqliteError( db->get(), "Failed to access gpkg_spatial_ref_sys table" );
+    const char *authority = reinterpret_cast<const char *>( sqlite3_column_text( stmtCheck.get(), 0 ) );
+    if ( !crs.wkt.empty() && ( !authority || crs.authName != authority || crs.authCode != sqlite3_column_int( stmtCheck.get(), 1 ) ) )
+      throw GeoDiffException( "Conflicting spatial reference ID " + std::to_string( crs.srsId ) );
+    return;
   }
-
-  if ( sqlite3_column_int( stmtCheck.get(), 0 ) )
-    return;  // already there
+  if ( res != SQLITE_DONE )
+    throwSqliteError( db->get(), "Failed to access gpkg_spatial_ref_sys table" );
 
   if ( crs.wkt.size() == 0 )
     throw GeoDiffException( "Tried to add new CRS without WKT definition" );
 
   Sqlite3Stmt stmt;
-  stmt.prepare( db, "INSERT INTO gpkg_spatial_ref_sys VALUES ('%q:%d', %d, '%q', %d, '%q', '')",
+  stmt.prepare( db, "INSERT INTO gpkg_spatial_ref_sys (srs_name, srs_id, organization, organization_coordsys_id, definition, description) VALUES ('%q:%d', %d, '%q', %d, '%q', '')",
                 crs.authName.c_str(), crs.authCode, crs.srsId, crs.authName.c_str(), crs.authCode,
                 crs.wkt.c_str() );
   res = sqlite3_step( stmt.get() );
@@ -1136,7 +1184,7 @@ static void addGpkgCrsDefinition( std::shared_ptr<Sqlite3Db> db, const CrsDefini
   }
 }
 
-static void addGpkgSpatialTable( std::shared_ptr<Sqlite3Db> db, const TableSchema &tbl, const Extent &extent )
+static void addGpkgSpatialTable( std::shared_ptr<Sqlite3Db> db, const TableSchema &tbl )
 {
   size_t i = tbl.geometryColumn();
   if ( i == SIZE_MAX )
@@ -1157,9 +1205,10 @@ static void addGpkgSpatialTable( std::shared_ptr<Sqlite3Db> db, const TableSchem
   //   srs_id INTEGER
 
   Sqlite3Stmt stmt;
-  stmt.prepare( db, "INSERT INTO gpkg_contents (table_name, data_type, identifier, min_x, min_y, max_x, max_y, srs_id) "
-                "VALUES ('%q', 'features', '%q', %f, %f, %f, %f, %d)",
-                tbl.name.c_str(), tbl.name.c_str(), extent.minX, extent.minY, extent.maxX, extent.maxY, srsId );
+  // Unknown bounds must be NULL. Zeroes describe a real point at (0, 0)
+  // and stop readers such as GDAL from computing the extent from the rows.
+  stmt.prepare( db, "INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id) "
+                "VALUES ('%q', 'features', '%q', %d)", tbl.name.c_str(), tbl.name.c_str(), srsId );
   int res = sqlite3_step( stmt.get() );
   if ( res != SQLITE_DONE )
   {
@@ -1186,7 +1235,7 @@ static void createTable( std::shared_ptr<Sqlite3Db> db, const TableSchema &tbl )
   if ( tbl.geometryColumn() != SIZE_MAX )
   {
     addGpkgCrsDefinition( db, tbl.crs );
-    addGpkgSpatialTable( db, tbl, Extent() );   // TODO: is it OK to set zeros?
+    addGpkgSpatialTable( db, tbl );
   }
 
   std::string sql, pkeyCols, columns;
@@ -1195,7 +1244,10 @@ static void createTable( std::shared_ptr<Sqlite3Db> db, const TableSchema &tbl )
     if ( !columns.empty() )
       columns += ", ";
 
-    columns += sqlitePrintf( "\"%w\" %s", c.name.c_str(), c.type.dbType.c_str() );
+    // The changeset stores the base type "geometry" separately from POINT,
+    // LINESTRING etc. Quote the declared type as well as the identifier.
+    const std::string &type = c.isGeometry && !c.geomType.empty() ? c.geomType : c.type.dbType;
+    columns += sqlitePrintf( "\"%w\" \"%w\"", c.name.c_str(), type.c_str() );
 
     if ( c.isNotNull )
       columns += " NOT NULL";
@@ -1233,24 +1285,27 @@ static void createTable( std::shared_ptr<Sqlite3Db> db, const TableSchema &tbl )
   }
 }
 
-static void removeGpkgSpatialTable( std::shared_ptr<Sqlite3Db> db, const std::string &tableName )
+// These metadata tables are optional and are excluded from row diffs. Only
+// remove records owned by this layer/column, inside the apply transaction.
+static void removeGpkgMetadata( std::shared_ptr<Sqlite3Db> db, const std::string &name, const std::string *column = nullptr )
 {
-  {
-    Sqlite3Stmt stmt;
-    stmt.prepare( db, "DELETE FROM gpkg_contents WHERE table_name = '%q'",
-                  tableName.c_str() );
-    int res = sqlite3_step( stmt.get() );
-    if ( res != SQLITE_DONE )
-      throwSqliteError( db->get(), "Failed to delete table from gpkg_contents table" );
-  }
+  if ( !tableExists( db, "gpkg_contents", "main" ) )
+    return;
 
+  std::vector<const char *> tables = { "gpkg_metadata_reference", "gpkg_data_columns", "gpkg_extensions" };
+  if ( !column )
+    tables.insert( tables.end(), { "gpkg_ogr_contents", "gpkg_geometry_columns", "gpkg_contents" } );
+  for ( const char *metadata : tables )
   {
+    if ( !tableExists( db, metadata, "main" ) )
+      continue;
     Sqlite3Stmt stmt;
-    stmt.prepare( db, "DELETE FROM gpkg_geometry_columns WHERE table_name = '%q'",
-                  tableName.c_str() );
-    int res = sqlite3_step( stmt.get() );
-    if ( res != SQLITE_DONE )
-      throwSqliteError( db->get(), "Failed to delete table from gpkg_geometry_columns table" );
+    std::string sql = sqlitePrintf( "DELETE FROM main.\"%w\" WHERE table_name = %Q", metadata, name.c_str() );
+    if ( column )
+      sql += sqlitePrintf( " AND column_name = %Q", column->c_str() );
+    stmt.prepare( db, sql );
+    if ( sqlite3_step( stmt.get() ) != SQLITE_DONE )
+      throwSqliteError( db->get(), "Failed to remove " + name + " from " + metadata );
   }
 }
 
@@ -1376,20 +1431,14 @@ void SqliteDriver::applySchemaChange( SqliteChangeApplyState &state, const Chang
 
   if ( const ChangesetCreateTableEntry *ctEntry = std::get_if<ChangesetCreateTableEntry>( &entry ) )
   {
-    // TODO: Also save full CRS definition inside diff? It's pretty large and
-    // we'd need it for all tables with geometry columns & geometry columns
-    // themselves.
-    CrsDefinition tableCrs;
-    for ( const TableColumnInfo &col : ctEntry->columns )
-    {
-      if ( col.isGeometry )
-        tableCrs.srsId = col.geomSrsId;
-    }
-
     Sqlite3SavepointTransaction transaction( context(), mDb );
     try
     {
-      createTable( mDb, { ctEntry->tableName, ctEntry->columns, tableCrs } );
+      TableSchema created{ ctEntry->tableName, ctEntry->columns, ctEntry->metadata.crs };
+      createTable( mDb, created );
+      if ( ctEntry->metadata.attributes )
+        executeSql( sqlitePrintf( "INSERT INTO gpkg_contents (table_name, data_type, identifier) VALUES (%Q, 'attributes', %Q)",
+                                  changedTableName.c_str(), changedTableName.c_str() ) );
     }
     catch ( const GeoDiffException & )
     {
@@ -1401,13 +1450,18 @@ void SqliteDriver::applySchemaChange( SqliteChangeApplyState &state, const Chang
   }
   else if ( const ChangesetDropTableEntry *dtEntry = std::get_if<ChangesetDropTableEntry>( &entry ) )
   {
+    const TableSchema actual = tableSchema( changedTableName );
+    const TableSchema expected{ changedTableName, dtEntry->columns, actual.crs };
+    if ( !actual.compareWithBaseTypes( expected ) )
+      throw GeoDiffException( "Schema mismatch dropping table " + changedTableName );
+
     // Check there's no data in table (zero rows)
     {
       Sqlite3Stmt stmt;
       stmt.prepare( mDb, "SELECT COUNT(*) FROM \"%w\"", dtEntry->tableName.c_str() );
       if ( sqlite3_step( stmt.get() ) != SQLITE_ROW )
         throwSqliteError( mDb->get(), "Getting row count in " + dtEntry->tableName );
-      if ( sqlite3_column_int( stmt.get(), 0 ) != 0 )
+      if ( sqlite3_column_int64( stmt.get(), 0 ) != 0 )
       {
         logApplyConflict( "drop_table_not_empty", entry );
         throw GeoDiffException( "Tried to drop non-empty table " + dtEntry->tableName );
@@ -1421,7 +1475,18 @@ void SqliteDriver::applySchemaChange( SqliteChangeApplyState &state, const Chang
       logApplyConflict( "drop_table_failed", entry, true );
       throwSqliteError( mDb->get(), "Failure deleting table: " + dtEntry->tableName );
     }
-    removeGpkgSpatialTable( mDb, dtEntry->tableName );
+    stmt.close();
+    const size_t geom = actual.geometryColumn();
+    if ( geom != SIZE_MAX )
+    {
+      // SQLite removes triggers on the layer, but the RTree virtual table
+      // and its shadow tables survive. Never drop an ordinary namesake.
+      const std::string index = "rtree_" + actual.name + "_" + actual.columns[geom].name;
+      if ( !executeSql( sqlitePrintf( "SELECT 1 FROM main.sqlite_master WHERE name=%Q AND type='table' "
+                                     "AND sql LIKE 'CREATE VIRTUAL TABLE %% USING rtree(%%'", index.c_str() ) ).empty() )
+        executeSql( sqlitePrintf( "DROP TABLE main.\"%w\"", index.c_str() ) );
+    }
+    removeGpkgMetadata( mDb, changedTableName );
   }
   else if ( const ChangesetAddColumnEntry *acEntry = std::get_if<ChangesetAddColumnEntry>( &entry ) )
   {
@@ -1465,7 +1530,7 @@ void SqliteDriver::applySchemaChange( SqliteChangeApplyState &state, const Chang
 
     TableSchema table = tableSchema( dcEntry->tableName );
     if ( dcEntry->columnIdx >= table.columns.size() ||
-         table.columns[dcEntry->columnIdx].name != dcEntry->column.name )
+         !table.columns[dcEntry->columnIdx].compareWithBaseTypes( dcEntry->column ) )
     {
       logApplyConflict( "drop_column_index_mismatch", entry );
       throw GeoDiffException( "Tried to drop column " + dcEntry->tableName + "." + dcEntry->column.name +
@@ -1482,7 +1547,7 @@ void SqliteDriver::applySchemaChange( SqliteChangeApplyState &state, const Chang
                     dcEntry->tableName.c_str(), dcEntry->column.name.c_str() );
       if ( sqlite3_step( stmt.get() ) != SQLITE_ROW )
         throwSqliteError( mDb->get(), "Getting row count in " + dcEntry->tableName + "." + dcEntry->column.name );
-      if ( sqlite3_column_int( stmt.get(), 0 ) != 0 )
+      if ( sqlite3_column_int64( stmt.get(), 0 ) != 0 )
       {
         logApplyConflict( "drop_column_not_empty", entry );
         throw GeoDiffException( "Tried to drop non-empty column " + dcEntry->tableName + "." + dcEntry->column.name );
@@ -1497,6 +1562,7 @@ void SqliteDriver::applySchemaChange( SqliteChangeApplyState &state, const Chang
       logApplyConflict( "drop_column_failed", entry, true );
       throwSqliteError( mDb->get(), "Failure deleting column: " + dcEntry->tableName + "." + dcEntry->column.name );
     }
+    removeGpkgMetadata( mDb, changedTableName, &dcEntry->column.name );
   }
   else
   {
@@ -1526,20 +1592,9 @@ void SqliteDriver::applyChangeset( ChangesetReader &reader )
 
   // get all triggers sql commands
   // that we do not recognize (gpkg triggers are filtered)
-  std::vector<std::string> triggerNames;
-  std::vector<std::string> triggerCmds;
-  sqliteTriggers( context(), mDb, triggerNames, triggerCmds );
-
-  for ( const std::string &name : triggerNames )
-  {
-    statement.prepare( mDb, "drop trigger '%q'", name.c_str() );
-    rc = sqlite3_step( statement.get() );
-    if ( SQLITE_DONE != rc )
-    {
-      logSqliteError( context(), mDb, "Failed to drop trigger " + name );
-    }
-    statement.close();
-  }
+  std::vector<SqliteTrigger> triggers = sqliteTriggers( mDb );
+  for ( const SqliteTrigger &trigger : triggers )
+    executeSql( sqlitePrintf( "DROP TRIGGER \"%w\"", trigger.name.c_str() ) );
 
   // Applying some entries may fail due to constraints, since they require the
   // entries to be in some specific, unknown order. To work around this, we
@@ -1615,20 +1670,22 @@ void SqliteDriver::applyChangeset( ChangesetReader &reader )
     }
     else
     {
+      const std::string name = entry.schemaChangeTableName();
+      if ( context()->isTableSkipped( name ) || startsWith( name, "gpkg_" ) )
+        continue;
       applySchemaChange( state, entry );
+      if ( std::holds_alternative<ChangesetDropTableEntry>( entry ) )
+      {
+        // DROP TABLE normally removes all triggers on the table. Don't
+        // reattach them even if a later entry reuses the name.
+        triggers.erase( std::remove_if( triggers.begin(), triggers.end(),
+        [&]( const SqliteTrigger & trigger ) { return trigger.table == name; } ), triggers.end() );
+      }
     }
   }
 
-  // recreate triggers
-  for ( const std::string &cmd : triggerCmds )
-  {
-    statement.prepare( mDb, "%s", cmd.c_str() );
-    if ( SQLITE_DONE != sqlite3_step( statement.get() ) )
-    {
-      logSqliteError( context(), mDb, "Failed to recreate trigger using SQL \"" + cmd + "\"" );
-    }
-    statement.close();
-  }
+  for ( const SqliteTrigger &trigger : triggers )
+    executeSql( trigger.sql );
 
   if ( !unrecoverableConflictCount )
   {
@@ -1689,7 +1746,7 @@ void SqliteDriver::dumpTableData( ChangesetWriter &writer, TableSchema tbl, bool
   }
   if ( rc != SQLITE_DONE )
   {
-    logSqliteError( context(), mDb, "Failure dumping changeset" );
+    throwSqliteError( mDb->get(), "Failure dumping changeset" );
   }
 }
 

@@ -51,8 +51,6 @@ struct TableChanges
   // List of entries affecting this table. Wrapped in optional so we can do
   // in-place O(1) deletions.
   std::vector<std::optional<ChangesetEntry>> entries;
-  // Entries output at the start. Used for column additions.
-  std::vector<ChangesetEntry> prefixEntries;
   TableEntriesMap dataEntries;
 };
 
@@ -243,52 +241,14 @@ void concatChangesets(
           }
         }
       }
-      else if ( ChangesetDropTableEntry *dtEntry = std::get_if<ChangesetDropTableEntry>( &fullEntry ) )
-      {
-        currentPhase( dtEntry->tableName ).entries.push_back( *dtEntry );
-        // Any later re-addition should be in a new phase, since we don't
-        // currently short-circuit addition-deletion pairs.
-        output[dtEntry->tableName].push_back( {} );
-      }
-      else if ( ChangesetDropColumnEntry *dcEntry = std::get_if<ChangesetDropColumnEntry>( &fullEntry ) )
-      {
-        // Short-circuting column removals is hard, since we can't just prepend
-        // it to other entries (the column needs to be NULLed out first). So
-        // for now we treat it as a barrier.
-        currentPhase( dcEntry->tableName ).entries.push_back( *dcEntry );
-        // We also need to start a new phase, since we can't merge entries
-        // anymore.
-        output[ dcEntry->tableName ].push_back( {} );
-      }
-      else if ( ChangesetCreateTableEntry *ctEntry = std::get_if<ChangesetCreateTableEntry>( &fullEntry ) )
-      {
-        TableChanges newPhase;
-        newPhase.entries = { *ctEntry };
-        output[ctEntry->tableName].push_back( newPhase );
-      }
-      else if ( ChangesetAddColumnEntry *acEntry = std::get_if<ChangesetAddColumnEntry>( &fullEntry ) )
-      {
-        currentPhase( acEntry->tableName ).prefixEntries.push_back( *acEntry );
-        // Add the column to all existing entries, since we pushed the column
-        // addition in front of them.
-        size_t newColumnCount = SIZE_MAX;
-        for ( auto &existingEntry : currentPhase( acEntry->tableName ).entries )
-        {
-          if ( !existingEntry ) continue;
-          ChangesetDataEntry *existingDEntry = std::get_if<ChangesetDataEntry>( &*existingEntry );
-          if ( !existingDEntry ) continue;
-          if ( newColumnCount == SIZE_MAX )
-            newColumnCount = existingDEntry->table->columnCount() + 1;
-          if ( existingDEntry->table->columnCount() != newColumnCount )
-            existingDEntry->table->primaryKeys.push_back( false );
-          if ( existingDEntry->oldValues.size() != 0 && existingDEntry->oldValues.size() != newColumnCount )
-            existingDEntry->oldValues.push_back( Value::makeNull() );
-          if ( existingDEntry->newValues.size() != 0 && existingDEntry->newValues.size() != newColumnCount )
-            existingDEntry->newValues.push_back( Value::makeNull() );
-        }
-      }
       else
-        throw GeoDiffException( "concatChanges: unhandled entry " + std::to_string( fullEntry.index() ) );
+      {
+        // Never merge rows across a schema change. Their column positions
+        // may differ, and a CREATE must precede any subsequent ADD COLUMN.
+        const std::string name = fullEntry.schemaChangeTableName();
+        currentPhase( name ).entries.push_back( fullEntry );
+        output[name].push_back( {} );
+      }
     }
   }
 
@@ -300,11 +260,6 @@ void concatChangesets(
   {
     for ( const auto &phase : phases )
     {
-      for ( const ChangesetEntry &e : phase.prefixEntries )
-      {
-        writer.writeEntry( e );
-      }
-
       std::shared_ptr<ChangesetTable> writtenSchema;
       for ( const std::optional<ChangesetEntry> &e : phase.entries )
       {

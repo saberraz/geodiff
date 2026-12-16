@@ -269,11 +269,22 @@ struct ChangesetDataEntry
   }
 };
 
+// Values outside the valid column count range make older readers fail
+// before interpreting an extended table definition as a row operation.
+struct ChangesetTableMetadata
+{
+  static constexpr int Attributes = 65537;
+  static constexpr int SpatialReference = 65538;
+  bool attributes = false;
+  CrsDefinition crs;
+};
+
 //! Entry for CREATE TABLE command
 struct ChangesetCreateTableEntry
 {
   std::string tableName;
   std::vector<TableColumnInfo> columns;
+  ChangesetTableMetadata metadata = {};
 };
 
 //! Entry for DROP TABLE command
@@ -281,6 +292,7 @@ struct ChangesetDropTableEntry
 {
   std::string tableName;
   std::vector<TableColumnInfo> columns;
+  ChangesetTableMetadata metadata = {};
 };
 
 //! Entry for ALTER TABLE ... ADD COLUMN command
